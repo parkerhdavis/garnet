@@ -1,7 +1,7 @@
 ![Garnet Icon](./resources/icons/128x128.png)
 # Garnet
 
-A free, open-source digital asset manager for a wide variety of asset types including image, video, audio, 3D models and animations, and more. The base install is a working DAM for any media type you drop into it: cross-format organization, search, preview, metadata, and built-in editing. Garnet is **offline and local**, operating as a surface over your local files. No proprietary library format, no forced ingestion, no cloud, no accounts. It indexes and operates where files already live.
+A free, open-source digital asset manager (DAM) for a wide variety of asset types including image, video, audio, 3D models and animations, and more. The base install is a working DAM for any media type you drop into it: cross-format organization, search, preview, metadata, and built-in editing. Garnet is **offline and local**, operating as a surface over your local files. No proprietary library format, no forced ingestion, no cloud, no accounts. It indexes and operates where files already live.
 
 I built Garnet as a media-first companion to one of my favorite and most personally important apps, [Obsidian](https://obsidian.md). Obsidian is a fantastic tool with a wonderful local-first philosophy, and I use it to manage all of my active documents and non-media files. But, as one might expect, it wasn't the right shape/feature fit for managing and editing media files -- of which I have a lot through my personal and professional projects in game and software development, music and video production, and photography.
 
