@@ -279,7 +279,7 @@ fn run_scan(id: i64, root_path: &Path) -> anyhow::Result<ScanReport> {
 		 PRAGMA journal_mode = WAL;
 		 PRAGMA busy_timeout = 5000;",
 	)?;
-	Ok(indexer::scan_root(&conn, id, root_path)?)
+	indexer::scan_root(&conn, id, root_path)
 }
 
 /// Spawn a background *targeted* update for the changed `paths` in a root — the

@@ -14,6 +14,7 @@
 //!   removed via `DELETE`, which also cascades `asset_metadata`,
 //!   `asset_tags`, and `collection_assets`.
 
+use anyhow::{bail, Context};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -44,7 +45,16 @@ struct ExistingRow {
 
 /// Scan a library root, syncing the `assets` table to reflect the current
 /// filesystem state. Returns counters describing what changed.
-pub fn scan_root(conn: &Connection, root_id: i64, root_path: &Path) -> rusqlite::Result<ScanReport> {
+///
+/// Refuses to run against a missing root, and refuses to delete rows when the
+/// root yields no files while catalog rows exist — an unmounted drive or a
+/// temporarily empty mount point must not wipe the catalog.
+pub fn scan_root(conn: &Connection, root_id: i64, root_path: &Path) -> anyhow::Result<ScanReport> {
+	let meta = std::fs::metadata(root_path)
+		.with_context(|| format!("library root unavailable: {}", root_path.display()))?;
+	if !meta.is_dir() {
+		bail!("library root is not a directory: {}", root_path.display());
+	}
 	let mut report = ScanReport {
 		root_id,
 		..Default::default()
@@ -221,6 +231,24 @@ pub fn scan_root(conn: &Connection, root_id: i64, root_path: &Path) -> rusqlite:
 			seen_ids.insert(new_id);
 		}
 
+		// A root that vanished or returns no files while rows exist is treated
+		// as unavailable, not as "every file was deleted" — bail and leave the
+		// catalog intact (dropping the transaction rolls it back). This covers
+		// an unmounted drive, an offline network mount, and a temporarily
+		// empty mount point.
+		if report.files_seen == 0 && !by_path.is_empty() {
+			tracing::warn!(
+				"scan: root_id={} yielded no files but has {} cataloged asset(s); leaving rows intact",
+				root_id,
+				by_path.len()
+			);
+			bail!(
+				"library root {} yielded no files while {} cataloged asset(s) exist; leaving catalog intact",
+				root_path.display(),
+				by_path.len()
+			);
+		}
+
 		// Anything in by_path whose id wasn't seen is a deletion.
 		for (_rel, row) in by_path.iter() {
 			if !seen_ids.contains(&row.id) {
@@ -270,6 +298,12 @@ pub fn update_paths(
 	root_path: &Path,
 	paths: &[PathBuf],
 ) -> rusqlite::Result<Option<ScanReport>> {
+	if !root_path.is_dir() {
+		// The root itself is gone; fall back to a full scan, which refuses to
+		// run against a missing root and reports the failure instead of
+		// deleting rows here.
+		return Ok(None);
+	}
 	let mut existing_files: Vec<(PathBuf, String)> = Vec::new(); // (abs, relative)
 	let mut missing_rels: Vec<String> = Vec::new();
 	let mut seen_rel: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -817,6 +851,54 @@ mod tests {
 	}
 
 	#[test]
+	fn missing_root_errors_and_preserves_rows() {
+		let tmp = tempfile::tempdir().unwrap();
+		let root = tmp.path().join("root");
+		std::fs::create_dir(&root).unwrap();
+		std::fs::write(root.join("a.txt"), b"hello").unwrap();
+		let conn = fresh_db();
+		let root_id = register_root(&conn, &root);
+		scan_root(&conn, root_id, &root).unwrap();
+		assert_eq!(row_count(&conn, root_id), 1);
+
+		// Root disappears (disconnected drive / unmounted volume).
+		std::fs::remove_dir_all(&root).unwrap();
+		let err = scan_root(&conn, root_id, &root).unwrap_err();
+		assert!(err.to_string().contains("unavailable"), "unexpected error: {err}");
+		assert_eq!(
+			row_count(&conn, root_id),
+			1,
+			"catalog rows survive a missing root"
+		);
+	}
+
+	#[test]
+	fn empty_root_with_existing_rows_is_not_wiped() {
+		let tmp = tempfile::tempdir().unwrap();
+		std::fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
+		let conn = fresh_db();
+		let root_id = register_root(&conn, tmp.path());
+		scan_root(&conn, root_id, tmp.path()).unwrap();
+
+		// All files gone while the directory still exists (empty mount point or
+		// a sync tool clearing the folder mid-scan) — refuse to delete.
+		std::fs::remove_file(tmp.path().join("a.txt")).unwrap();
+		let err = scan_root(&conn, root_id, tmp.path()).unwrap_err();
+		assert!(err.to_string().contains("yielded no files"), "unexpected error: {err}");
+		assert_eq!(row_count(&conn, root_id), 1);
+	}
+
+	#[test]
+	fn empty_new_root_scans_cleanly() {
+		let tmp = tempfile::tempdir().unwrap();
+		let conn = fresh_db();
+		let root_id = register_root(&conn, tmp.path());
+		let report = scan_root(&conn, root_id, tmp.path()).unwrap();
+		assert_eq!(report.files_seen, 0);
+		assert_eq!(row_count(&conn, root_id), 0);
+	}
+
+	#[test]
 	fn detects_modifications() {
 		let tmp = tempfile::tempdir().unwrap();
 		let a = tmp.path().join("a.txt");
@@ -837,12 +919,19 @@ mod tests {
 	fn cascades_metadata_on_delete() {
 		let tmp = tempfile::tempdir().unwrap();
 		std::fs::write(tmp.path().join("a.txt"), b"hello").unwrap();
+		// A second file keeps the root non-empty so the scan is allowed to
+		// process the deletion (a root with zero files is treated as offline).
+		std::fs::write(tmp.path().join("b.txt"), b"world").unwrap();
 		let conn = fresh_db();
 		let root_id = register_root(&conn, tmp.path());
 		scan_root(&conn, root_id, tmp.path()).unwrap();
 
 		let asset_id: i64 = conn
-			.query_row("SELECT id FROM assets LIMIT 1", [], |r| r.get(0))
+			.query_row(
+				"SELECT id FROM assets WHERE relative_path = 'a.txt'",
+				[],
+				|r| r.get(0),
+			)
 			.unwrap();
 		conn.execute(
 			"INSERT INTO asset_metadata (asset_id, key, value) VALUES (?1, 'k', 'v')",
@@ -1093,6 +1182,20 @@ mod tests {
 		std::fs::remove_dir_all(&sub).unwrap();
 		// `sub` is gone but still has a tracked child → None.
 		assert!(update_paths(&conn, root_id, tmp.path(), &[sub])
+			.unwrap()
+			.is_none());
+	}
+
+	#[test]
+	fn targeted_update_falls_back_when_root_missing() {
+		let tmp = tempfile::tempdir().unwrap();
+		let root = tmp.path().join("root");
+		std::fs::create_dir(&root).unwrap();
+		let conn = fresh_db();
+		let root_id = register_root(&conn, &root);
+		std::fs::remove_dir_all(&root).unwrap();
+		// Missing root → full-scan fallback, which reports the root unavailable.
+		assert!(update_paths(&conn, root_id, &root, &[root.join("a.txt")])
 			.unwrap()
 			.is_none());
 	}
