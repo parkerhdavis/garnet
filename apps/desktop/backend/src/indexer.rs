@@ -43,13 +43,69 @@ struct ExistingRow {
 	content_hash: Option<String>,
 }
 
+/// Maximum number of catalog mutations applied per write transaction during a
+/// scan. Between batches the connection holds no transaction, so interactive
+/// writes from other connections (tags, workspace edits, pins) can interleave
+/// with a long scan instead of hitting `SQLITE_BUSY`.
+const SCAN_WRITE_BATCH: usize = 256;
+
+/// One catalog mutation planned during the read-only filesystem pass of a
+/// scan and applied during the short write batches.
+enum ScanOp {
+	Update {
+		id: i64,
+		size: i64,
+		mtime: Option<i64>,
+		format: Option<String>,
+		hash: Option<String>,
+		metadata: Vec<(&'static str, String)>,
+	},
+	Rename {
+		id: i64,
+		relative: String,
+		size: i64,
+		mtime: Option<i64>,
+		format: Option<String>,
+	},
+	Insert {
+		root_id: i64,
+		relative: String,
+		abs: PathBuf,
+		size: i64,
+		mtime: Option<i64>,
+		format: Option<String>,
+		hash: Option<String>,
+		metadata: Vec<(&'static str, String)>,
+	},
+	Backfill {
+		id: i64,
+		metadata: Vec<(&'static str, String)>,
+	},
+	Delete {
+		id: i64,
+	},
+}
+
 /// Scan a library root, syncing the `assets` table to reflect the current
 /// filesystem state. Returns counters describing what changed.
 ///
-/// Refuses to run against a missing root, and refuses to delete rows when the
-/// root yields no files while catalog rows exist — an unmounted drive or a
-/// temporarily empty mount point must not wipe the catalog.
+/// Runs in two phases: a read-only filesystem walk that stats, hashes, and
+/// extracts metadata outside any transaction, then short batched write
+/// transactions apply the planned catalog changes so interactive writes can
+/// interleave with a long scan. Refuses to run against a missing root, and
+/// refuses to delete rows when the root yields no files while catalog rows
+/// exist — an unmounted drive or a temporarily empty mount point must not
+/// wipe the catalog.
 pub fn scan_root(conn: &Connection, root_id: i64, root_path: &Path) -> anyhow::Result<ScanReport> {
+	scan_root_with_hook(conn, root_id, root_path, |_| {})
+}
+
+fn scan_root_with_hook<F: FnMut(usize)>(
+	conn: &Connection,
+	root_id: i64,
+	root_path: &Path,
+	on_batch_committed: F,
+) -> anyhow::Result<ScanReport> {
 	let meta = std::fs::metadata(root_path)
 		.with_context(|| format!("library root unavailable: {}", root_path.display()))?;
 	if !meta.is_dir() {
@@ -83,9 +139,8 @@ pub fn scan_root(conn: &Connection, root_id: i64, root_path: &Path) -> anyhow::R
 		}
 	}
 
-	// Build a hash → id index for unseen rows so renames can be detected in
-	// O(1). Populated lazily once we've reduced `by_path` to "unseen" only.
 	let mut seen_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+	let mut ops: Vec<ScanOp> = Vec::new();
 
 	// Asset ids in this root that already carry extracted metadata. Used to
 	// backfill files indexed *before* a given extractor existed: an unchanged
@@ -122,142 +177,148 @@ pub fn scan_root(conn: &Connection, root_id: i64, root_path: &Path) -> anyhow::R
 		}
 	}
 
-	let tx = conn.unchecked_transaction()?;
+	for entry in WalkDir::new(root_path)
+		.follow_links(false)
+		.into_iter()
+		.filter_map(|e| e.ok())
 	{
-		for entry in WalkDir::new(root_path)
-			.follow_links(false)
-			.into_iter()
-			.filter_map(|e| e.ok())
-		{
-			if !entry.file_type().is_file() {
+		if !entry.file_type().is_file() {
+			continue;
+		}
+		report.files_seen += 1;
+
+		let abs = entry.path();
+		let relative = match abs.strip_prefix(root_path) {
+			Ok(p) => p.to_string_lossy().to_string(),
+			Err(_) => {
+				report.files_skipped += 1;
 				continue;
 			}
-			report.files_seen += 1;
+		};
 
-			let abs = entry.path();
-			let relative = match abs.strip_prefix(root_path) {
-				Ok(p) => p.to_string_lossy().to_string(),
-				Err(_) => {
-					report.files_skipped += 1;
-					continue;
+		let meta = match entry.metadata() {
+			Ok(m) => m,
+			Err(_) => {
+				report.files_skipped += 1;
+				continue;
+			}
+		};
+		let size = meta.len() as i64;
+		let mtime = meta
+			.modified()
+			.ok()
+			.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+			.map(|d| d.as_secs() as i64);
+		let format = abs
+			.extension()
+			.and_then(|s| s.to_str())
+			.map(|s| s.to_ascii_lowercase());
+
+		let existing = by_path.get(&relative).cloned();
+
+		if let Some(row) = existing {
+			if row.size == Some(size) && row.mtime == mtime {
+				// Unchanged — fast path. Backfill metadata for files indexed
+				// before (a newer version of) their extractor existed: audio
+				// files missing the current extractor's marker, or other
+				// handled formats with no metadata at all.
+				let needs_backfill = match format.as_deref() {
+					Some(ext) if AUDIO_EXTS.contains(&ext) => !audio_indexed.contains(&row.id),
+					Some(ext) if extracts_metadata(ext) => !has_metadata.contains(&row.id),
+					_ => false,
+				};
+				if needs_backfill {
+					let metadata = extract_metadata(abs, format.as_deref());
+					ops.push(ScanOp::Backfill { id: row.id, metadata });
+					report.metadata_extracted += 1;
 				}
-			};
-
-			let meta = match entry.metadata() {
-				Ok(m) => m,
-				Err(_) => {
-					report.files_skipped += 1;
-					continue;
-				}
-			};
-			let size = meta.len() as i64;
-			let mtime = meta
-				.modified()
-				.ok()
-				.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-				.map(|d| d.as_secs() as i64);
-			let format = abs
-				.extension()
-				.and_then(|s| s.to_str())
-				.map(|s| s.to_ascii_lowercase());
-
-			let existing = by_path.get(&relative).cloned();
-
-			if let Some(row) = existing {
-				if row.size == Some(size) && row.mtime == mtime {
-					// Unchanged — fast path. Backfill metadata for files indexed
-					// before (a newer version of) their extractor existed: audio
-					// files missing the current extractor's marker, or other
-					// handled formats with no metadata at all.
-					let needs_backfill = match format.as_deref() {
-						Some(ext) if AUDIO_EXTS.contains(&ext) => !audio_indexed.contains(&row.id),
-						Some(ext) if extracts_metadata(ext) => !has_metadata.contains(&row.id),
-						_ => false,
-					};
-					if needs_backfill {
-						refresh_metadata(&tx, row.id, abs, format.as_deref())?;
-						report.metadata_extracted += 1;
-					}
-					seen_ids.insert(row.id);
-					continue;
-				}
-
-				// Same path, different size/mtime → modified.
-				let hash = hash_file(abs).ok();
-				tx.execute(
-					"UPDATE assets SET size = ?1, mtime = ?2, format = ?3, content_hash = ?4 WHERE id = ?5",
-					params![size, mtime, format, hash, row.id],
-				)?;
-				refresh_metadata(&tx, row.id, abs, format.as_deref())?;
-				report.files_updated += 1;
-				report.metadata_extracted += 1;
 				seen_ids.insert(row.id);
 				continue;
 			}
 
-			// File at a path we don't have a row for. Maybe a brand-new asset,
-			// maybe a rename of an unseen row.
+			// Same path, different size/mtime → modified.
 			let hash = hash_file(abs).ok();
-			let rename_target = match &hash {
-				Some(h) => find_unseen_by_hash(&by_path, &seen_ids, h),
-				None => None,
-			};
-
-			if let Some(target_id) = rename_target {
-				tx.execute(
-					"UPDATE assets SET relative_path = ?1, size = ?2, mtime = ?3, format = ?4 WHERE id = ?5",
-					params![relative, size, mtime, format, target_id],
-				)?;
-				report.files_renamed += 1;
-				seen_ids.insert(target_id);
-				continue;
-			}
-
-			// Brand-new insert.
-			tx.execute(
-				"INSERT INTO assets (root_id, relative_path, size, mtime, format, content_hash)
-				 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-				params![root_id, relative, size, mtime, format, hash],
-			)?;
-			let new_id = tx.last_insert_rowid();
-			refresh_metadata(&tx, new_id, abs, format.as_deref())?;
-			// Seed user-editable metadata from the file's xattr/ADS mirror, if
-			// any. Lets metadata that travelled with the file (copied from
-			// another machine, restored from backup) repopulate the DB without
-			// the user re-entering it. No-op when no mirror is present.
-			crate::garnet_metadata::seed_from_mirror(&tx, new_id, abs);
-			report.files_inserted += 1;
+			let metadata = extract_metadata(abs, format.as_deref());
+			ops.push(ScanOp::Update {
+				id: row.id,
+				size,
+				mtime,
+				format,
+				hash,
+				metadata,
+			});
+			report.files_updated += 1;
 			report.metadata_extracted += 1;
-			seen_ids.insert(new_id);
+			seen_ids.insert(row.id);
+			continue;
 		}
 
-		// A root that vanished or returns no files while rows exist is treated
-		// as unavailable, not as "every file was deleted" — bail and leave the
-		// catalog intact (dropping the transaction rolls it back). This covers
-		// an unmounted drive, an offline network mount, and a temporarily
-		// empty mount point.
-		if report.files_seen == 0 && !by_path.is_empty() {
-			tracing::warn!(
-				"scan: root_id={} yielded no files but has {} cataloged asset(s); leaving rows intact",
-				root_id,
-				by_path.len()
-			);
-			bail!(
-				"library root {} yielded no files while {} cataloged asset(s) exist; leaving catalog intact",
-				root_path.display(),
-				by_path.len()
-			);
+		// File at a path we don't have a row for. Maybe a brand-new asset,
+		// maybe a rename of an unseen row.
+		let hash = hash_file(abs).ok();
+		let rename_target = match &hash {
+			Some(h) => find_unseen_by_hash(&by_path, &seen_ids, h),
+			None => None,
+		};
+
+		if let Some(target_id) = rename_target {
+			ops.push(ScanOp::Rename {
+				id: target_id,
+				relative,
+				size,
+				mtime,
+				format,
+			});
+			report.files_renamed += 1;
+			seen_ids.insert(target_id);
+			continue;
 		}
 
-		// Anything in by_path whose id wasn't seen is a deletion.
-		for (_rel, row) in by_path.iter() {
-			if !seen_ids.contains(&row.id) {
-				tx.execute("DELETE FROM assets WHERE id = ?1", params![row.id])?;
-				report.files_deleted += 1;
-			}
+		// Brand-new insert. Metadata extraction happens here, outside any
+		// transaction; the mirror seed runs at apply time once the row id
+		// exists.
+		let metadata = extract_metadata(abs, format.as_deref());
+		ops.push(ScanOp::Insert {
+			root_id,
+			relative,
+			abs: abs.to_path_buf(),
+			size,
+			mtime,
+			format,
+			hash,
+			metadata,
+		});
+		report.files_inserted += 1;
+		report.metadata_extracted += 1;
+	}
+
+	// A root that vanished or returns no files while rows exist is treated
+	// as unavailable, not as "every file was deleted" — bail before applying
+	// anything and leave the catalog intact. This covers an unmounted drive,
+	// an offline network mount, and a temporarily empty mount point.
+	if report.files_seen == 0 && !by_path.is_empty() {
+		tracing::warn!(
+			"scan: root_id={} yielded no files but has {} cataloged asset(s); leaving rows intact",
+			root_id,
+			by_path.len()
+		);
+		bail!(
+			"library root {} yielded no files while {} cataloged asset(s) exist; leaving catalog intact",
+			root_path.display(),
+			by_path.len()
+		);
+	}
+
+	// Anything in by_path whose id wasn't seen is a deletion. Deletions go
+	// last so rename targets are re-pathed before their old paths are swept.
+	for (_rel, row) in by_path.iter() {
+		if !seen_ids.contains(&row.id) {
+			ops.push(ScanOp::Delete { id: row.id });
+			report.files_deleted += 1;
 		}
 	}
-	tx.commit()?;
+
+	apply_scan_ops_batched(conn, &ops, on_batch_committed)?;
 
 	tracing::info!(
 		"scan complete: root_id={} seen={} inserted={} updated={} renamed={} deleted={} skipped={}",
@@ -342,10 +403,13 @@ pub fn update_paths(
 		root_id,
 		..Default::default()
 	};
-	let tx = conn.unchecked_transaction()?;
+	let mut ops: Vec<ScanOp> = Vec::new();
+	let mut renamed_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
 
 	// Creates / modifies / rename targets first, so a rename re-paths the
 	// existing row before its old path is considered for deletion below.
+	// All stat/hash/metadata work happens read-only on `conn` before any
+	// write transaction opens.
 	for (abs, rel) in &existing_files {
 		report.files_seen += 1;
 		let meta = match std::fs::metadata(abs) {
@@ -366,17 +430,21 @@ pub fn update_paths(
 			.and_then(|s| s.to_str())
 			.map(|s| s.to_ascii_lowercase());
 
-		if let Some(row) = select_existing(&tx, root_id, rel)? {
+		if let Some(row) = select_existing(conn, root_id, rel)? {
 			if row.size == Some(size) && row.mtime == mtime {
 				report.files_skipped += 1; // unchanged
 				continue;
 			}
 			let hash = hash_file(abs).ok();
-			tx.execute(
-				"UPDATE assets SET size = ?1, mtime = ?2, format = ?3, content_hash = ?4 WHERE id = ?5",
-				params![size, mtime, format, hash, row.id],
-			)?;
-			refresh_metadata(&tx, row.id, abs, format.as_deref())?;
+			let metadata = extract_metadata(abs, format.as_deref());
+			ops.push(ScanOp::Update {
+				id: row.id,
+				size,
+				mtime,
+				format,
+				hash,
+				metadata,
+			});
 			report.files_updated += 1;
 			report.metadata_extracted += 1;
 			continue;
@@ -384,36 +452,48 @@ pub fn update_paths(
 
 		// No row at this path: brand-new, or a rename whose source is now gone.
 		let hash = hash_file(abs).ok();
-		if let Some(src_id) = find_rename_source(&tx, root_id, root_path, hash.as_deref())? {
-			tx.execute(
-				"UPDATE assets SET relative_path = ?1, size = ?2, mtime = ?3, format = ?4 WHERE id = ?5",
-				params![rel, size, mtime, format, src_id],
-			)?;
-			report.files_renamed += 1;
-			continue;
+		if let Some(src_id) = find_rename_source(conn, root_id, root_path, hash.as_deref())? {
+			if !renamed_ids.contains(&src_id) {
+				ops.push(ScanOp::Rename {
+					id: src_id,
+					relative: rel.clone(),
+					size,
+					mtime,
+					format,
+				});
+				renamed_ids.insert(src_id);
+				report.files_renamed += 1;
+				continue;
+			}
 		}
 
-		tx.execute(
-			"INSERT INTO assets (root_id, relative_path, size, mtime, format, content_hash)
-			 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-			params![root_id, rel, size, mtime, format, hash],
-		)?;
-		let new_id = tx.last_insert_rowid();
-		refresh_metadata(&tx, new_id, abs, format.as_deref())?;
-		crate::garnet_metadata::seed_from_mirror(&tx, new_id, abs);
+		let metadata = extract_metadata(abs, format.as_deref());
+		ops.push(ScanOp::Insert {
+			root_id,
+			relative: rel.clone(),
+			abs: abs.clone(),
+			size,
+			mtime,
+			format,
+			hash,
+			metadata,
+		});
 		report.files_inserted += 1;
 		report.metadata_extracted += 1;
 	}
 
 	// Deletions: a gone path whose row wasn't just re-pathed by a rename above.
 	for rel in &missing_rels {
-		if let Some(row) = select_existing(&tx, root_id, rel)? {
-			tx.execute("DELETE FROM assets WHERE id = ?1", params![row.id])?;
+		if let Some(row) = select_existing(conn, root_id, rel)? {
+			if renamed_ids.contains(&row.id) {
+				continue;
+			}
+			ops.push(ScanOp::Delete { id: row.id });
 			report.files_deleted += 1;
 		}
 	}
 
-	tx.commit()?;
+	apply_scan_ops_batched(conn, &ops, |_| {})?;
 	tracing::info!(
 		"targeted update: root_id={} seen={} inserted={} updated={} renamed={} deleted={} skipped={}",
 		root_id,
@@ -519,19 +599,110 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
 	Ok(hasher.finalize().to_hex().to_string())
 }
 
-fn refresh_metadata(
+/// Apply planned scan operations in short per-batch transactions, calling
+/// `on_batch_committed` after each commit so callers (and tests) can observe
+/// that the connection holds no transaction between batches.
+fn apply_scan_ops_batched<F: FnMut(usize)>(
+	conn: &Connection,
+	ops: &[ScanOp],
+	mut on_batch_committed: F,
+) -> rusqlite::Result<()> {
+	for (batch_index, chunk) in ops.chunks(SCAN_WRITE_BATCH).enumerate() {
+		let tx = conn.unchecked_transaction()?;
+		for op in chunk {
+			apply_scan_op(&tx, op)?;
+		}
+		tx.commit()?;
+		on_batch_committed(batch_index + 1);
+	}
+	Ok(())
+}
+
+fn apply_scan_op(conn: &Connection, op: &ScanOp) -> rusqlite::Result<()> {
+	match op {
+		ScanOp::Update {
+			id,
+			size,
+			mtime,
+			format,
+			hash,
+			metadata,
+		} => {
+			conn.execute(
+				"UPDATE assets SET size = ?1, mtime = ?2, format = ?3, content_hash = ?4 WHERE id = ?5",
+				params![size, mtime, format.as_deref(), hash.as_deref(), id],
+			)?;
+			replace_metadata(conn, *id, metadata)?;
+		}
+		ScanOp::Rename {
+			id,
+			relative,
+			size,
+			mtime,
+			format,
+		} => {
+			conn.execute(
+				"UPDATE assets SET relative_path = ?1, size = ?2, mtime = ?3, format = ?4 WHERE id = ?5",
+				params![relative, size, mtime, format.as_deref(), id],
+			)?;
+		}
+		ScanOp::Insert {
+			root_id,
+			relative,
+			abs,
+			size,
+			mtime,
+			format,
+			hash,
+			metadata,
+		} => {
+			conn.execute(
+				"INSERT INTO assets (root_id, relative_path, size, mtime, format, content_hash)
+				 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+				params![root_id, relative, size, mtime, format.as_deref(), hash.as_deref()],
+			)?;
+			let new_id = conn.last_insert_rowid();
+			replace_metadata(conn, new_id, metadata)?;
+			// Seed user-editable metadata from the file's xattr/ADS mirror, if
+			// any. Lets metadata that travelled with the file (copied from
+			// another machine, restored from backup) repopulate the DB without
+			// the user re-entering it. No-op when no mirror is present.
+			crate::garnet_metadata::seed_from_mirror(conn, new_id, abs);
+		}
+		ScanOp::Backfill { id, metadata } => {
+			replace_metadata(conn, *id, metadata)?;
+		}
+		ScanOp::Delete { id } => {
+			conn.execute("DELETE FROM assets WHERE id = ?1", params![id])?;
+		}
+	}
+	Ok(())
+}
+
+/// Replace all stored `asset_metadata` rows for one asset with `pairs`.
+fn replace_metadata(
 	conn: &Connection,
 	asset_id: i64,
-	abs_path: &Path,
-	format: Option<&str>,
+	pairs: &[(&'static str, String)],
 ) -> rusqlite::Result<()> {
-	// Drop any previous extraction for this asset; we re-derive everything.
 	conn.execute(
 		"DELETE FROM asset_metadata WHERE asset_id = ?1",
 		params![asset_id],
 	)?;
+	if !pairs.is_empty() {
+		let mut stmt = conn
+			.prepare("INSERT INTO asset_metadata (asset_id, key, value) VALUES (?1, ?2, ?3)")?;
+		for (k, v) in pairs {
+			stmt.execute(params![asset_id, *k, v.as_str()])?;
+		}
+	}
+	Ok(())
+}
 
-	let mut pairs: Vec<(&str, String)> = Vec::new();
+/// Extract per-format metadata pairs for one file. Pure filesystem/format work
+/// — no database access — so scans can run it outside any write transaction.
+fn extract_metadata(abs_path: &Path, format: Option<&str>) -> Vec<(&'static str, String)> {
+	let mut pairs: Vec<(&'static str, String)> = Vec::new();
 
 	if let Some(ext) = format {
 		match ext {
@@ -545,29 +716,16 @@ fn refresh_metadata(
 		}
 		if matches!(ext, "jpg" | "jpeg" | "tif" | "tiff") {
 			if let Some(exif_pairs) = read_exif(abs_path) {
-				for (k, v) in exif_pairs {
-					pairs.push((k, v));
-				}
+				pairs.extend(exif_pairs);
 			}
 		}
-
 		if AUDIO_EXTS.contains(&ext) {
 			if let Some(audio_pairs) = read_audio_tags(abs_path) {
-				for (k, v) in audio_pairs {
-					pairs.push((k, v));
-				}
+				pairs.extend(audio_pairs);
 			}
 		}
 	}
-
-	if !pairs.is_empty() {
-		let mut stmt = conn
-			.prepare("INSERT INTO asset_metadata (asset_id, key, value) VALUES (?1, ?2, ?3)")?;
-		for (k, v) in pairs {
-			stmt.execute(params![asset_id, k, v])?;
-		}
-	}
-	Ok(())
+	pairs
 }
 
 fn read_exif(path: &Path) -> Option<Vec<(&'static str, String)>> {
@@ -608,7 +766,7 @@ const AUDIO_EXTS: &[&str] = &[
 	"mp3", "wav", "flac", "aac", "ogg", "oga", "m4a", "opus", "wma", "aif", "aiff", "ape", "ac3",
 ];
 
-/// Formats whose metadata `refresh_metadata` extracts (image dimensions / EXIF,
+/// Formats whose metadata `extract_metadata` extracts (image dimensions / EXIF,
 /// audio tags). Gate for the unchanged-file metadata backfill.
 fn extracts_metadata(ext: &str) -> bool {
 	matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "bmp" | "tif" | "tiff" | "webp")
@@ -765,6 +923,25 @@ mod tests {
 		conn
 	}
 
+	fn fresh_db_file(path: &Path) -> Connection {
+		let conn = Connection::open(path).unwrap();
+		conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 200;")
+			.unwrap();
+		conn.execute_batch(
+			"CREATE TABLE migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+		)
+		.unwrap();
+		for (v, sql) in MIGRATIONS {
+			conn.execute_batch(sql).unwrap();
+			conn.execute(
+				"INSERT INTO migrations (version, applied_at) VALUES (?1, strftime('%s','now'))",
+				[v],
+			)
+			.unwrap();
+		}
+		conn
+	}
+
 	fn register_root(conn: &Connection, path: &Path) -> i64 {
 		conn.execute(
 			"INSERT INTO library_roots (path, added_at) VALUES (?1, strftime('%s','now'))",
@@ -896,6 +1073,54 @@ mod tests {
 		let report = scan_root(&conn, root_id, tmp.path()).unwrap();
 		assert_eq!(report.files_seen, 0);
 		assert_eq!(row_count(&conn, root_id), 0);
+	}
+
+	#[test]
+	fn another_connection_can_write_between_scan_batches() {
+		let tmp = tempfile::tempdir().unwrap();
+		let root = tmp.path().join("root");
+		std::fs::create_dir(&root).unwrap();
+		for i in 0..(SCAN_WRITE_BATCH + 1) {
+			std::fs::write(root.join(format!("f{i:03}.txt")), b"x").unwrap();
+		}
+		let db_path = tmp.path().join("library.sqlite");
+		let conn = fresh_db_file(&db_path);
+		let root_id = register_root(&conn, &root);
+
+		let writer_path = db_path.clone();
+		let mut batches = 0usize;
+		let report = scan_root_with_hook(&conn, root_id, &root, |batch| {
+			batches += 1;
+			assert_eq!(batch, batches, "hook called once per committed batch");
+			let other = Connection::open(&writer_path).unwrap();
+			other.execute_batch("PRAGMA busy_timeout = 200;").unwrap();
+			other
+				.execute(
+					"INSERT INTO workspaces (name, type, config, sort_order, created_at)
+					 VALUES (?1, 'library', '{}', 0, 0)",
+					params![format!("w{batch}")],
+				)
+				.expect("another connection must be able to write between scan batches");
+		})
+		.unwrap();
+
+		assert_eq!(report.files_inserted, (SCAN_WRITE_BATCH + 1) as u64);
+		assert!(
+			batches >= 2,
+			"expected at least two write batches, got {batches}"
+		);
+		let written: i64 = conn
+			.query_row("SELECT COUNT(*) FROM workspaces", [], |r| r.get(0))
+			.unwrap();
+		assert_eq!(written as usize, batches);
+		let assets: i64 = conn
+			.query_row(
+				"SELECT COUNT(*) FROM assets WHERE root_id = ?1",
+				[root_id],
+				|r| r.get(0),
+			)
+			.unwrap();
+		assert_eq!(assets, SCAN_WRITE_BATCH as i64 + 1);
 	}
 
 	#[test]
