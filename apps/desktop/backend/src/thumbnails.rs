@@ -35,7 +35,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 const DEFAULT_SIZE: u32 = 240;
 const IMAGE_FORMATS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"];
@@ -235,7 +235,7 @@ pub fn ensure_thumbnail(
 /// in the new image.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn save_model_thumbnail(
+pub async fn save_model_thumbnail(
 	asset_id: i64,
 	abs_path: String,
 	mtime: Option<i64>,
@@ -243,8 +243,33 @@ pub fn save_model_thumbnail(
 	png_base64: String,
 	motion_only: bool,
 	has_animation: bool,
-	state: tauri::State<crate::AppState>,
 	app: AppHandle,
+) -> Result<(), String> {
+	crate::run_blocking(move || {
+		save_model_thumbnail_sync(
+			asset_id,
+			abs_path,
+			mtime,
+			size,
+			png_base64,
+			motion_only,
+			has_animation,
+			&app,
+		)
+	})
+	.await
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_model_thumbnail_sync(
+	asset_id: i64,
+	abs_path: String,
+	mtime: Option<i64>,
+	size: Option<u32>,
+	png_base64: String,
+	motion_only: bool,
+	has_animation: bool,
+	app: &AppHandle,
 ) -> Result<(), String> {
 	let size = size.unwrap_or(DEFAULT_SIZE).clamp(32, 1024);
 	let path = PathBuf::from(&abs_path);
@@ -264,7 +289,7 @@ pub fn save_model_thumbnail(
 	// Best-effort — a DB hiccup shouldn't fail the thumbnail save (the PNG
 	// is already on disk).
 	{
-		match state.db.lock() {
+		match app.state::<crate::AppState>().db.lock() {
 			Ok(conn) => {
 				let motion_value: i64 = if motion_only { 1 } else { 0 };
 				let anim_value: i64 = if has_animation { 1 } else { 0 };

@@ -82,6 +82,19 @@ pub struct AppState {
 	pub media_token: String,
 }
 
+/// Run a blocking closure on Tokio's blocking pool from an async Tauri command,
+/// mapping a task join failure to the standard error string. Async commands
+/// keep filesystem and database work off the main thread.
+pub(crate) async fn run_blocking<T, F>(f: F) -> Result<T, String>
+where
+	T: Send + 'static,
+	F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+	tokio::task::spawn_blocking(f)
+		.await
+		.map_err(|e| format!("Task failed: {e}"))?
+}
+
 #[derive(serde::Serialize)]
 struct MediaServerConfig {
 	port: u16,

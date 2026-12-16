@@ -20,7 +20,7 @@ use crate::AppState;
 use rusqlite::{Connection, ToSql};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use tauri::State;
+use tauri::{AppHandle, Manager};
 
 /// Audio extensions the Music Library shows when no explicit filter is set.
 /// Mirrors the indexer's `AUDIO_EXTS` (minus MIDI, which has no tags/audio).
@@ -254,13 +254,17 @@ pub fn group_tracks(tracks: Vec<Track>) -> Vec<Album> {
 }
 
 #[tauri::command]
-pub fn list_music_library(
-	state: State<AppState>,
+pub async fn list_music_library(
+	app: AppHandle,
 	under_path: Option<String>,
 	formats: Option<Vec<String>>,
 ) -> Result<MusicLibrary, String> {
-	let conn = state.db.lock().map_err(stringify)?;
-	list_music_library_impl(&conn, under_path.as_deref(), formats.as_deref()).map_err(stringify)
+	crate::run_blocking(move || {
+		let state = app.state::<AppState>();
+		let conn = state.db.lock().map_err(stringify)?;
+		list_music_library_impl(&conn, under_path.as_deref(), formats.as_deref()).map_err(stringify)
+	})
+	.await
 }
 
 #[cfg(test)]

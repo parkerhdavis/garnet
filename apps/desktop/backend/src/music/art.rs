@@ -36,7 +36,15 @@ fn cache_key(abs_path: &str, mtime: Option<i64>, size: u32) -> String {
 /// PNG (the frontend wraps it in `convertFileSrc`), or `None` when no embedded
 /// or folder art is found.
 #[tauri::command]
-pub fn load_album_art(
+pub async fn load_album_art(
+	abs_path: String,
+	mtime: Option<i64>,
+	size: Option<u32>,
+) -> Result<Option<String>, String> {
+	crate::run_blocking(move || load_album_art_sync(abs_path, mtime, size)).await
+}
+
+fn load_album_art_sync(
 	abs_path: String,
 	mtime: Option<i64>,
 	size: Option<u32>,

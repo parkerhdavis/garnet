@@ -21,7 +21,7 @@ use anyhow::Context;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use tauri::State;
+use tauri::{AppHandle, Manager};
 
 fn stringify<E: std::fmt::Display>(e: E) -> String {
 	e.to_string()
@@ -109,8 +109,20 @@ fn lookup_asset(
 /// `new_name` must be a bare filename — no path separators, no leading dot
 /// gymnastics. The new path must not already exist.
 #[tauri::command]
-pub fn rename_asset(
-	state: State<AppState>,
+pub async fn rename_asset(
+	app: AppHandle,
+	asset_id: i64,
+	new_name: String,
+) -> Result<AssetOpResult, String> {
+	crate::run_blocking(move || {
+		let state = app.state::<AppState>();
+		rename_asset_sync(&state, asset_id, new_name)
+	})
+	.await
+}
+
+fn rename_asset_sync(
+	state: &AppState,
 	asset_id: i64,
 	new_name: String,
 ) -> Result<AssetOpResult, String> {
@@ -174,8 +186,20 @@ pub fn rename_asset(
 /// which case the file still moves, but the asset row is deleted because
 /// the file is no longer in the library.
 #[tauri::command]
-pub fn move_asset(
-	state: State<AppState>,
+pub async fn move_asset(
+	app: AppHandle,
+	asset_id: i64,
+	dest_dir: String,
+) -> Result<AssetOpResult, String> {
+	crate::run_blocking(move || {
+		let state = app.state::<AppState>();
+		move_asset_sync(&state, asset_id, dest_dir)
+	})
+	.await
+}
+
+fn move_asset_sync(
+	state: &AppState,
 	asset_id: i64,
 	dest_dir: String,
 ) -> Result<AssetOpResult, String> {
@@ -259,7 +283,11 @@ pub fn move_asset(
 /// (the row no longer exists, so we can't reference it by id). The
 /// filesystem watcher's debounced rescan reconciles the DB afterward.
 #[tauri::command]
-pub fn move_file(from_abs_path: String, dest_dir: String) -> Result<String, String> {
+pub async fn move_file(from_abs_path: String, dest_dir: String) -> Result<String, String> {
+	crate::run_blocking(move || move_file_sync(from_abs_path, dest_dir)).await
+}
+
+fn move_file_sync(from_abs_path: String, dest_dir: String) -> Result<String, String> {
 	tracing::info!("move_file request: from={:?} dest_dir={:?}", from_abs_path, dest_dir);
 	let from = PathBuf::from(&from_abs_path);
 	if !from.exists() {
@@ -328,10 +356,15 @@ pub struct TrashResult {
 /// from `assets`. The DB row goes away immediately so the UI updates without
 /// waiting on a rescan. Undo is `restore_from_trash`.
 #[tauri::command]
-pub fn trash_asset(
-	state: State<AppState>,
-	asset_id: i64,
-) -> Result<TrashResult, String> {
+pub async fn trash_asset(app: AppHandle, asset_id: i64) -> Result<TrashResult, String> {
+	crate::run_blocking(move || {
+		let state = app.state::<AppState>();
+		trash_asset_sync(&state, asset_id)
+	})
+	.await
+}
+
+fn trash_asset_sync(state: &AppState, asset_id: i64) -> Result<TrashResult, String> {
 	tracing::info!("trash_asset request: asset_id={}", asset_id);
 	let conn = state.db.lock().map_err(stringify)?;
 	let (_root_id, root_path, relative_path) =
@@ -360,10 +393,14 @@ pub fn trash_asset(
 /// since been placed at the original path, the restore errors out rather
 /// than clobbering it.
 #[tauri::command]
-pub fn restore_from_trash(
+pub async fn restore_from_trash(
 	trash_path: String,
 	destination_abs_path: String,
 ) -> Result<(), String> {
+	crate::run_blocking(move || restore_from_trash_sync(trash_path, destination_abs_path)).await
+}
+
+fn restore_from_trash_sync(trash_path: String, destination_abs_path: String) -> Result<(), String> {
 	let from = PathBuf::from(&trash_path);
 	let to = PathBuf::from(&destination_abs_path);
 	if !from.exists() {
@@ -403,8 +440,20 @@ pub struct CopyResult {
 /// on its own; the returned `copied_abs_path` lets the caller wire an undo that
 /// trashes the copy.
 #[tauri::command]
-pub fn copy_asset(
-	state: State<AppState>,
+pub async fn copy_asset(
+	app: AppHandle,
+	asset_id: i64,
+	dest_dir: String,
+) -> Result<CopyResult, String> {
+	crate::run_blocking(move || {
+		let state = app.state::<AppState>();
+		copy_asset_sync(&state, asset_id, dest_dir)
+	})
+	.await
+}
+
+fn copy_asset_sync(
+	state: &AppState,
 	asset_id: i64,
 	dest_dir: String,
 ) -> Result<CopyResult, String> {
@@ -455,7 +504,11 @@ pub fn copy_asset(
 /// been indexed as a new asset by the time undo runs, so we address it by path
 /// rather than id; the watcher's rescan drops any row that pointed at it.
 #[tauri::command]
-pub fn trash_file(abs_path: String) -> Result<TrashResult, String> {
+pub async fn trash_file(abs_path: String) -> Result<TrashResult, String> {
+	crate::run_blocking(move || trash_file_sync(abs_path)).await
+}
+
+fn trash_file_sync(abs_path: String) -> Result<TrashResult, String> {
 	tracing::info!("trash_file request: abs_path={:?}", abs_path);
 	let original = PathBuf::from(&abs_path);
 	if !original.exists() {
@@ -490,12 +543,16 @@ pub struct RenamePair {
 /// may resolve to the same path, and a target may pre-exist on disk only if it
 /// belongs to a source in this batch.
 #[tauri::command]
-pub fn rename_assets(
-	state: State<AppState>,
+pub async fn rename_assets(
+	app: AppHandle,
 	renames: Vec<RenamePair>,
 ) -> Result<Vec<AssetOpResult>, String> {
-	let conn = state.db.lock().map_err(stringify)?;
-	rename_assets_impl(&conn, &renames)
+	crate::run_blocking(move || {
+		let state = app.state::<AppState>();
+		let conn = state.db.lock().map_err(stringify)?;
+		rename_assets_impl(&conn, &renames)
+	})
+	.await
 }
 
 /// Core of [`rename_assets`], split out so it can be tested against an
