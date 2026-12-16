@@ -90,7 +90,19 @@
 		"licenseFile": "../../../LICENSE.md",
 		"fileAssociations": [
 			{
-				"ext": ["png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp", "avif", "svg", "ico"],
+				"ext": [
+					"png",
+					"jpg",
+					"jpeg",
+					"gif",
+					"bmp",
+					"tif",
+					"tiff",
+					"webp",
+					"avif",
+					"svg",
+					"ico"
+				],
 				"name": "Image",
 				"description": "Image",
 				"role": "Viewer",
@@ -111,7 +123,19 @@
 				"mimeType": "audio/mpeg,audio/wav,audio/flac,audio/ogg,audio/aiff,audio/mp4,audio/opus"
 			},
 			{
-				"ext": ["gltf", "glb", "obj", "stl", "ply", "fbx", "usd", "usda", "usdc", "usdz", "blend"],
+				"ext": [
+					"gltf",
+					"glb",
+					"obj",
+					"stl",
+					"ply",
+					"fbx",
+					"usd",
+					"usda",
+					"usdc",
+					"usdz",
+					"blend"
+				],
 				"name": "3D Model",
 				"description": "3D model",
 				"role": "Viewer"
