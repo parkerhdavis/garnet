@@ -79,11 +79,21 @@ use tracing_subscriber::EnvFilter;
 pub struct AppState {
 	pub db: Mutex<rusqlite::Connection>,
 	pub media_port: u16,
+	pub media_token: String,
+}
+
+#[derive(serde::Serialize)]
+struct MediaServerConfig {
+	port: u16,
+	token: String,
 }
 
 #[tauri::command]
-fn get_media_port(state: tauri::State<AppState>) -> u16 {
-	state.media_port
+fn get_media_server(state: tauri::State<AppState>) -> MediaServerConfig {
+	MediaServerConfig {
+		port: state.media_port,
+		token: state.media_token.clone(),
+	}
 }
 
 /// Holds a file path Garnet was launched with — e.g. via "Open with Garnet" /
@@ -200,14 +210,16 @@ fn main() {
 		}
 	};
 
-	let media_port = match timings.time("start media server", media_server::spawn) {
-		Ok(p) => p,
+	let media = match timings.time("start media server", media_server::spawn) {
+		Ok(info) => info,
 		Err(e) => {
 			tracing::error!("Failed to start media server: {e}");
 			eprintln!("Failed to start media server: {e}");
 			std::process::exit(1);
 		}
 	};
+	let media_port = media.port;
+	let media_token = media.token;
 
 	// The file path (if any) Garnet was launched with — drained by the frontend
 	// once it mounts. Captured before the builder so the very first launch's
@@ -231,7 +243,11 @@ fn main() {
 		.plugin(tauri_plugin_dialog::init())
 		.plugin(tauri_plugin_fs::init())
 		.plugin(tauri_plugin_opener::init())
-		.manage(AppState { db: Mutex::new(db), media_port })
+		.manage(AppState {
+			db: Mutex::new(db),
+			media_port,
+			media_token,
+		})
 		.manage(StartupTimingsState(Arc::clone(&timings)))
 		.manage(PendingOpen(Mutex::new(pending_open)))
 		.setup(move |app| {
@@ -390,7 +406,7 @@ fn main() {
 			pin_source,
 			unpin_source,
 			list_plugins,
-			get_media_port,
+			get_media_server,
 			preview_edit,
 			commit_edit,
 			video_info,

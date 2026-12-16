@@ -381,7 +381,8 @@ export const api = {
 	audioStop: () => invoke<void>("audio_stop"),
 	audioSetVolume: (volumeDb: number) =>
 		invoke<void>("audio_set_volume", { volumeDb }),
-	getMediaPort: () => invoke<number>("get_media_port"),
+	getMediaServer: () =>
+		invoke<{ port: number; token: string }>("get_media_server"),
 	renameAsset: (assetId: number, newName: string) =>
 		invoke<AssetOpResult>("rename_asset", { assetId, newName }),
 	/// Rename a batch of assets in one collision-safe pass. The frontend
@@ -446,10 +447,11 @@ export type VideoInfo = {
 /// custom URI schemes regardless of how their handlers respond, and Tauri's
 /// asset pipe wasn't built to stream video-sized payloads anyway. Images
 /// continue to use `convertFileSrc` (asset://) where that works fine.
-let _cachedMediaPort: number | null = null;
+let _cachedMediaServer: { port: number; token: string } | null = null;
 export async function mediaUrl(absPath: string): Promise<string> {
-	if (_cachedMediaPort === null) {
-		_cachedMediaPort = await api.getMediaPort();
+	if (_cachedMediaServer === null) {
+		_cachedMediaServer = await api.getMediaServer();
 	}
-	return `http://127.0.0.1:${_cachedMediaPort}/file?path=${encodeURIComponent(absPath)}`;
+	const { port, token } = _cachedMediaServer;
+	return `http://127.0.0.1:${port}/file?path=${encodeURIComponent(absPath)}&token=${encodeURIComponent(token)}`;
 }
