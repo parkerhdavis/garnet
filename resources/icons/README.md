@@ -1,4 +1,4 @@
-Icon generation for Garnet. `generate-icons.sh` produces every size/format Tauri's bundler expects and copies the splash images into `apps/desktop/frontend/public/`. Until a real icon source PNG lands here, `make icons` and `make build` will both fail loudly — that's intentional.
+Icon generation for Garnet. `generate-icons.sh` produces every size/format Tauri's bundler expects and copies the splash images into `apps/desktop/frontend/public/`. The source files live in this directory; update them and run `make icons` to regenerate the bundled icon set and splash images.
 
 # Required source files
 

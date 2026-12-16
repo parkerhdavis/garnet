@@ -53,6 +53,16 @@ A non-destructive editor that previews on the original at full resolution (GPU-a
 - **Geometry**: crop (aspect-ratio presets + rule-of-thirds guides), resize, rotate, and corner-round
 - Hold `\` to peek the original, full undo/redo, and a choice of **save-as-new** or **overwrite**
 
+### Video Editor
+
+A non-destructive editor for video files on its own route, using the system `ffmpeg` and `ffprobe`.
+
+- **Trim** with in/out handles on a scrub timeline
+- **Geometry**: crop, resize, and 90° rotation
+- **Adjustments**: brightness, contrast, saturation, and hue
+- **Export** to MP4 (H.264 or H.265), WebM (VP9), MOV (H.264), or GIF
+- Live preview renders a frame extracted at the playhead with client-side geometry and color filters that match the saved output, and the timeline supports frame-stepping playback
+
 ### Automations
 
 Build reusable batch pipelines and run them across many files at once: base steps (**convert**, **resize**, and **rename** with token patterns) plus steps contributed by plugins. Runs in parallel with live progress in the footer, and pipelines save as named presets.
@@ -96,7 +106,7 @@ A catalog-backed workspace that organizes your indexed audio into an **album-art
 - **State Management:** Zustand 5
 - **Library DB:** SQLite via `rusqlite`
 
-Stack mirrors [Packi](https://github.com/parkerhdavis/Packi) for code reuse and a consistent offline/local ethos.
+The stack follows the standard offline-first desktop setup used across the project's tools.
 
 ---
 

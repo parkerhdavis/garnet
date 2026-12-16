@@ -19,13 +19,13 @@
 //! - `commit_video_edit` — translate the whole operation list into ONE ffmpeg
 //!   invocation and transcode to disk.
 //!
-//! Why frame-based preview instead of an inline `<video>`: on Linux webkit2gtk,
-//! `<video>` playback through the asset/media path is unreliable (MediaError
-//! code 4). Extracting frames sidesteps the webview's media pipeline entirely
-//! and is frame-accurate and cross-platform.
+//! Preview is frame-based: `video_frame` extracts the frame at the playhead and
+//! the frontend previews geometry and color edits client-side over it (CSS
+//! filters plus the shared `EditorCanvas` geometry).
 //!
-//! As with the image editor, the live (CSS) color preview is approximate; the
-//! committed ffmpeg `eq`/`hue` math is the source of truth for the saved file.
+//! The committed ffmpeg filterchain replicates the W3C/CSS filter math in RGB
+//! (`build_color_filters`), so the saved file matches the live CSS-filter
+//! preview; it does not use ffmpeg's `eq`/`hue`.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

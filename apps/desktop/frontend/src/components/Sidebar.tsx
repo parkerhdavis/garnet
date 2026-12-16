@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Left navigation. Two-tier hierarchy:
 //!
-//! - **Workspaces** — user-defined collections (manual + filter-rule based).
-//!   V1 ships with the section structure + a "new workspace" affordance;
-//!   functionality lands in a later phase.
+//! - **Workspaces** — user-created entities whose `type` selects the
+//!   workspace-interior workflow (the base library view, 3D Texturing, or
+//!   Music Library). Users can create, rename, reorder, and configure them;
+//!   manual and smart collections beyond the workflow types are still deferred.
 //! - **Library**
 //!     - **Sources** — pinned source folders (any library root or subfolder
 //!       thereof). User-driven via the "Pin source" button at the bottom of
 //!       the subsection.
 //!     - **Types** — one page per media category (Images, Videos, Animations,
-//!       Audio, Models). Each will land as a pre-filtered Library view; V1
-//!       stubs the destination.
+//!       Audio, Models, Other). Each is a pre-filtered Library view.
 //! - **Management**
 //!     - **Functions** — Plugins manager + Automations.
 //!     - **Settings** — split into subsections (Library Roots, Appearance,

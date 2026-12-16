@@ -3,6 +3,7 @@ This directory holds the manifest mirrors for Garnet's first-party plugins. The 
 # What's here today
 
 - `texturing/manifest.json` — descriptive manifest for the **3D Texturing** plugin (Garnet's first plugin: channel packing, normal-map ops, texture-size analysis, material preview). It mirrors the behavioral source of truth, which is the frontend registration under `apps/desktop/frontend/src/plugins/texturing/`.
+- `music/manifest.json` — descriptive manifest for the **Music Library** plugin (Garnet's second plugin: catalog-backed album/artist browsing, native audio playback, and waveforms), mirroring `apps/desktop/frontend/src/plugins/music/` and the backend commands in `apps/desktop/backend/src/music/`.
 - `example-plugin/manifest.json` — the original placeholder showing the proposed manifest fields. Kept as a shape reference.
 
 # Where a compiled-in plugin actually lives

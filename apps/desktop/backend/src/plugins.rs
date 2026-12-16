@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Plugin enumeration stub. Phase 1 only — there is no loader yet, and the
-//! plugin-loading model (dynamic Rust plugin, sidecar process, JS-only) is a
-//! deliberate open question. See the Plugin System doc in the project wiki.
+//! Disk-installed plugin manifest enumeration. Garnet's first-party plugins are
+//! compiled into the binary (the decided plugin-loading model: compiled-in +
+//! registry; see the Plugin System doc in the project wiki) and register through
+//! the frontend contribution registry. This module reads
+//! `<config_dir>/garnet/plugins/<id>/manifest.json` from disk for any future
+//! third-party plugins; the in-app Plugins page currently reads only the
+//! compiled-in registry, so this path is reserved.
 //!
-//! `list_plugins` reads `<config_dir>/garnet/plugins/<id>/manifest.json` from
-//! disk and returns whatever it finds. Nothing actually *executes* a plugin's
-//! code yet. The repo's `plugins/example-plugin/manifest.json` is a shape
-//! sketch, not a runtime artifact.
+//! The repo's `plugins/*/manifest.json` files are descriptive mirrors, not
+//! runtime artifacts, and nothing here executes a plugin's code.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Per-user app settings persisted as JSON alongside the library DB. Only the
-//! window-size fields are wired up today; future settings (theme, last-opened
-//! library, etc.) extend this struct with `Option<T>` fields so older settings
-//! files still load.
+//! Per-user app settings persisted as JSON alongside the library DB. Window
+//! size and `enabled_plugins` are wired up today; future settings (theme,
+//! last-opened library, etc.) extend this struct with `Option<T>` fields so
+//! older settings files still load.
 
 use serde::{Deserialize, Serialize};
 use std::io::Write;
